@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "@/lib/chat-schema";
+import { CLINE_PROVIDER_REMOVED_MESSAGE } from "@/lib/cline-provider-stage";
 import { MAX_LIVE_COMMAND_OUTPUT_CHARS } from "@/lib/command-output";
 import { ChatMessages } from "./chat-messages";
 
@@ -257,6 +258,12 @@ describe("ChatMessages tool disclosures", () => {
 			meta: { toolName: "custom_tool", hookEventName: "history_tool_use" },
 		};
 		await renderMessages([tool], { status: "completed" });
+		expect(container.querySelector(".cline-chat-tool-progress")).toBeNull();
+		await renderMessages([tool], {
+			status: "starting",
+			isHistoryPreview: true,
+		});
+		expect(container.querySelector(".cline-chat-streaming-title")).toBeNull();
 		expect(container.querySelector(".cline-chat-tool-progress")).toBeNull();
 		await renderMessages([tool], { status: "running" });
 		expect(container.querySelector(".cline-chat-tool-progress")).not.toBeNull();
@@ -2342,6 +2349,27 @@ describe("ChatMessages thinking indicator", () => {
 		).toBe(true);
 	});
 
+	it("keeps archived messages readable without a transcript startup indicator", async () => {
+		await renderMessages(
+			[
+				userMessage,
+				{
+					id: "assistant-1",
+					sessionId: "session-1",
+					role: "assistant",
+					content: "Previous answer",
+					createdAt: 2,
+				},
+			],
+			{ status: "starting", isHistoryPreview: true },
+		);
+		expect(container.textContent).toContain("Previous answer");
+		expect(container.textContent).not.toContain("Thinking...");
+		expect(
+			container.querySelector('button[aria-label="Copy assistant message"]'),
+		).not.toBeNull();
+	});
+
 	it("keeps showing while running until the first assistant output arrives", async () => {
 		await renderMessages([userMessage], { status: "running" });
 		expect(container.textContent).toContain("Thinking...");
@@ -2630,6 +2658,33 @@ describe("ChatMessages credential failures", () => {
 			"Open API providers",
 		]);
 		await act(async () => buttons[0]?.click());
+		expect(onFixCredentials).toHaveBeenCalledWith("models");
+	});
+});
+
+describe("ChatMessages blocked Cline provider", () => {
+	it("reads as guidance with an Open settings action", async () => {
+		const onFixCredentials = vi.fn();
+		await renderMessages(
+			[
+				{
+					id: "error-removed",
+					sessionId: "session-1",
+					role: "error",
+					content: CLINE_PROVIDER_REMOVED_MESSAGE,
+					createdAt: 1,
+				},
+			],
+			{ error: CLINE_PROVIDER_REMOVED_MESSAGE, onFixCredentials },
+		);
+		expect(container.querySelector('[data-role="error"]')).toBeNull();
+		const notice = container.querySelector('[data-role="status"]');
+		expect(notice?.textContent).toContain(CLINE_PROVIDER_REMOVED_MESSAGE);
+		expect(container.textContent).not.toContain("The run failed");
+		const action = [...(notice?.querySelectorAll("button") ?? [])].find(
+			(button) => button.textContent === "Open settings",
+		);
+		await act(async () => action?.click());
 		expect(onFixCredentials).toHaveBeenCalledWith("models");
 	});
 });

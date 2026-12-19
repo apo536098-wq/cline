@@ -123,10 +123,24 @@ export function flattenToolResultContent(
 				case "image":
 					return `[image:${block.mediaType}]`;
 				default:
-					return "";
+					return truncateText(
+						stringifyToolResultBlock(block),
+						TOOL_RESULT_CHAR_LIMIT,
+					);
 			}
 		})
 		.join("\n");
+}
+
+function stringifyToolResultBlock(block: unknown): string {
+	try {
+		return (
+			JSON.stringify(block, createImageAwareReplacer().replacer) ??
+			String(block)
+		);
+	} catch {
+		return String(block);
+	}
 }
 
 export function truncateToolResultContentForCompaction(
@@ -750,6 +764,12 @@ function resolveSummaryMaxOutputTokens(config: ProviderConfig): number {
 	return DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS;
 }
 
+/**
+ * The summary request would rather not spend its output budget on thinking,
+ * so it asks for thinking off where the model is known to allow that. The
+ * session's own reasoning settings otherwise stand, including an explicit
+ * disable the user chose.
+ */
 export function resolveSummarizerConfig(options: {
 	activeProviderConfig: ProviderConfig;
 	summarizer?: CoreCompactionSummarizerConfig;
@@ -760,13 +780,13 @@ export function resolveSummarizerConfig(options: {
 			const { maxOutputTokens: _maxOutputTokens, ...rest } = config;
 			return {
 				...rest,
-				thinking: false,
+				preferThinkingOff: true,
 			};
 		}
 		return {
 			...config,
 			maxOutputTokens: resolveSummaryMaxOutputTokens(config),
-			thinking: false,
+			preferThinkingOff: true,
 		};
 	};
 	if (!summarizer) {

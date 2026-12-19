@@ -1,5 +1,4 @@
-import { clearOnboardingModelsCache, getClineOnboardingModels } from "@/core/controller/models/getClineOnboardingModels"
-import type { OnboardingModel } from "@/shared/proto/cline/state"
+import { resolveClineProviderStage } from "@/shared/cline-provider-stage"
 import { FEATURE_FLAGS, FeatureFlag, FeatureFlagDefaultValue } from "@/shared/services/feature-flags/feature-flags"
 import { Logger } from "@/shared/services/Logger"
 import { telemetryService } from "../telemetry"
@@ -68,14 +67,12 @@ export class FeatureFlagsService {
 				this.cache.set(flag, payload ?? false)
 			}
 		} catch (error) {
-			// On error, clear cache info to force refresh on next poll
+			// Keep the last good flags (a network blip must not drop the provider stage); retry on next poll.
 			if (pollGeneration === this.pollGeneration) {
-				this.cacheInfo = { updateTime: 0, userId: null }
+				this.cacheInfo = { ...this.cacheInfo, updateTime: 0 }
 			}
 			throw error
 		}
-
-		getClineOnboardingModels() // Refresh onboarding models cache if relevant flag changed
 	}
 
 	private getFeatureFlag(flagName: FeatureFlag): FeatureFlagPayload | undefined {
@@ -123,18 +120,17 @@ export class FeatureFlagsService {
 		return this.cache.get(flagName) ?? FeatureFlagDefaultValue[flagName]
 	}
 
-	public getWorktreesEnabled(): boolean {
-		return this.getBooleanFlagEnabled(FeatureFlag.WORKTREES)
+	public getClineProviderStage() {
+		// Read the variant separately: a JSON payload must never enable a false flag.
+		const flags = this.cacheInfo.flagsPayload
+		return resolveClineProviderStage(
+			flags?.featureFlags?.[FeatureFlag.CLINE_PROVIDER_STAGE],
+			flags?.featureFlagPayloads?.[FeatureFlag.CLINE_PROVIDER_STAGE],
+		)
 	}
 
-	public getOnboardingOverrides() {
-		const payload = this.cache.get(FeatureFlag.ONBOARDING_MODELS)
-		// Check if payload is object
-		if (payload && typeof payload === "object" && !Array.isArray(payload)) {
-			return payload.models as unknown as Record<string, OnboardingModel & { hidden?: boolean }>
-		}
-		clearOnboardingModelsCache()
-		return undefined
+	public getWorktreesEnabled(): boolean {
+		return this.getBooleanFlagEnabled(FeatureFlag.WORKTREES)
 	}
 
 	/**

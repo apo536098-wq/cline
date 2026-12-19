@@ -373,11 +373,13 @@ export {
 	type McpSseTransportConfig,
 	type McpStdioTransportConfig,
 	type McpStreamableHttpTransportConfig,
+	type McpToolAnnotations,
 	type McpToolCallRequest,
 	type McpToolCallResult,
 	type McpToolDescriptor,
 	type McpToolNameTransform,
 	type McpToolProvider,
+	normalizeMcpToolAnnotations,
 	type ProbeMcpServerConnectionOptions,
 	type ProbeMcpServerConnectionResult,
 	parseMcpServerRegistration,
@@ -435,6 +437,10 @@ export {
 	type TeamTeammateRuntimeConfig,
 	toTeamProgressLifecycleEvent,
 } from "./extensions/tools/team";
+export {
+	createUxVerifierTool,
+	UX_VERIFIER_INSTRUCTIONS,
+} from "./extensions/tools/team/ux-verification";
 export {
 	createAgentHooksExtension,
 	createHookAuditHooks,
@@ -644,6 +650,13 @@ export {
 	toggleDisabledTool,
 	writeGlobalSettings,
 } from "./services/global-settings";
+export {
+	cancelLocalModelPull,
+	getLocalModelsStatus,
+	LOCAL_RUNTIME_BACKENDS,
+	startLocalModelPull,
+} from "./services/local-models/local-models-service";
+export type { LocalRuntimeBackend } from "./services/local-models/runtimes/shared";
 export type {
 	MarketplaceActionResult,
 	MarketplaceEntryInput,
@@ -790,7 +803,6 @@ export type {
 	CaptureAgentUnexpectedReasoningTokensInput,
 	CaptureCompactionExecutedProperties,
 	CaptureCompactionSkippedProperties,
-	GitSnapshotProperties,
 	TelemetryAgentIdentityProperties,
 	TelemetryAgentKind,
 	TelemetryCompactionMode,
@@ -814,7 +826,6 @@ export {
 	captureConversationTurnEvent,
 	captureDiffEditFailure,
 	captureExtensionActivated,
-	captureGitSnapshot,
 	captureHookDiscovery,
 	captureMentionFailed,
 	captureMentionSearchResults,
@@ -990,6 +1001,7 @@ export {
 	type ArtifactPublisher,
 	createPublishArtifactsTool,
 } from "./artifacts/publish";
+export { createUxVerificationReportTool } from "./artifacts/ux-verification";
 export type { ConnectorsRequest } from "./extensions/composio/composio-meta-tools";
 export { resolveComposioConnectionStatePath } from "./extensions/composio/composio-tools-extension";
 export {
@@ -1056,10 +1068,16 @@ export {
 	ToolPresets,
 	truncateCommandOutput,
 } from "./extensions/tools";
+export { createHubMcpApi, type HubMcpApi } from "./hub/client/mcp";
 export { createHubPluginCommandsApi } from "./hub/client/plugin-commands";
+export { createHubProvidersApi } from "./hub/client/providers";
 export * from "./remote/remote-environments";
 export { ensureLoginShellPath } from "./remote/shell-path";
-export { isClineAccountFeatureEnabled } from "./services/feature-flags/cline-account-feature-flags";
+export {
+	isClineAccountFeatureEnabled,
+	isClineConnectorsEnabled,
+	isClineConnectorsRemoved,
+} from "./services/feature-flags/cline-account-feature-flags";
 export {
 	applyClineFeaturedModels,
 	type ClineRecommendedModel,
@@ -1070,6 +1088,7 @@ export {
 	getCachedClineRecommendedModels,
 	peekClineRecommendedModels,
 	resetClineRecommendedModelsCacheForTests,
+	resolveClineDefaultModelId,
 } from "./services/llms/cline-recommended-models";
 export {
 	clearLiveModelsCatalogCache,

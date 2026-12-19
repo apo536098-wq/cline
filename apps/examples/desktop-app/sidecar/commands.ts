@@ -20,7 +20,7 @@ import {
 	posix,
 	sep,
 } from "node:path";
-import { isDeepStrictEqual, promisify } from "node:util";
+import { promisify } from "node:util";
 import type {
 	ClineAccountActionRequest,
 	CoreSettingsSnapshot,
@@ -33,33 +33,27 @@ import type {
 	SaveProviderSettingsActionRequest,
 } from "@cline/core";
 import {
-	addLocalProvider,
 	ClineAccountService,
 	type ClineAccountUser,
 	clearAccountTelemetryIdentity,
 	createConfiguredStreamingTranscriptionSession,
+	createHubMcpApi,
+	createHubProvidersApi,
 	createUserInstructionConfigService,
-	ensureCustomProvidersLoaded,
 	executeClineAccountAction,
-	fetchClineRecommendedModels,
 	getCoreBuiltinToolCatalog,
-	getLocalProviderModels,
 	getLocalTranscriptionModels,
 	getProviderAuthHandler,
 	identifyAccount,
 	isModelToolEnabledGlobally,
 	listHookConfigFiles,
-	listLocalProviders,
 	normalizeOAuthProvider,
 	ProviderSettingsManager,
-	parseMcpServerRegistration,
 	persistClineAccountTelemetryIdentity,
-	probeMcpServerConnection,
 	RemoteEnvironmentService,
 	readGlobalSettings,
 	readSessionCheckpointHistory,
 	resolveClineAccountTelemetryIdentity,
-	resolveMcpServerRegistration,
 	resolveSessionBackend,
 	resolveAgentConfigSearchPaths as resolveSharedAgentConfigSearchPaths,
 	SESSION_IMPORT_TOOLS,
@@ -67,14 +61,10 @@ import {
 	SessionImportService,
 	type SessionImportTool,
 	SqliteSessionStore,
-	saveLocalProviderSettings,
 	saveVoiceInputSettings,
 	setAutoUpdateEnabledGlobally,
-	setMcpServerDisabled,
 	setTelemetryOptOutGlobally,
 	transcribeConfiguredVoiceInput,
-	updateLocalProvider,
-	updateMcpSettingsFileSync,
 	upgradeManagedHub,
 } from "@cline/core";
 import { CloudSessionApi } from "@cline/core/cloud";
@@ -88,12 +78,22 @@ import {
 	ONE_TIME_SCHEDULE_CRON_PATTERN,
 	ONE_TIME_SCHEDULE_RUN_AT_METADATA_KEY,
 	readHubScheduleMode,
+	type ScheduleRecord,
 } from "@cline/shared";
 import { readFileSyncStrippingUtf8Bom } from "@cline/shared/node";
-import { resolveClineDir, resolveMcpSettingsPath } from "@cline/shared/storage";
+import {
+	isWorkspaceTrusted,
+	resolveChatWorkspacePath,
+	resolveClineDir,
+	trustWorkspace,
+} from "@cline/shared/storage";
 import { z } from "zod";
 import packageJson from "../package.json";
 import { CLINE_ACCOUNT_NOT_AUTHENTICATED_RESULT } from "../webview/lib/cline-account-state";
+import {
+	assertClineProviderAvailable,
+	clineProviderCapabilities,
+} from "../webview/lib/cline-provider-stage";
 import { MAX_RECORDED_AUDIO_BYTES } from "../webview/lib/voice-input-limits";
 import { resolveDesktopTelemetryUser } from "./client-context";
 import {
@@ -148,7 +148,6 @@ import {
 	resolveKeybindingsPath,
 	writeKeybindings,
 } from "./keybindings";
-import { clearLegacyProviderCredentials } from "./legacy-provider-credentials";
 import {
 	handleLocalModelsCommand,
 	LOCAL_MODELS_COMMANDS,
@@ -159,16 +158,10 @@ import {
 	uninstallLocalPrimitive,
 	uninstallMarketplaceEntryForDesktopCommand,
 } from "./marketplace";
+
 import {
-	ensureMcpSettingsFile,
-	readMcpServersResponse,
-	shouldProbeMcpServerAfterUpsert,
-} from "./mcp";
-import {
-	cancelMcpOAuthAuthorizationForReason,
-	McpOAuthAuthorizationCancelledError,
-	runCancellableMcpOAuthAuthorization,
-	shouldRestoreEnabledStateAfterOAuthCancellation,
+	cancelMcpOAuthAuthorization,
+	runMcpOAuthAuthorization,
 } from "./mcp-oauth";
 import {
 	cancelProviderOAuthLogin,
@@ -506,40 +499,6 @@ function readProviderSettingsUpdate(
 				Omit<SaveProviderSettingsActionRequest, "action" | "providerId">
 			>)
 		: {};
-}
-
-/**
- * Transport type + URL a server record actually points at, tolerating both
- * the nested `transport` shape and legacy flat fields (mirrors
- * readMcpServersResponse).
- */
-function mcpTransportIdentity(name: string, record: JsonRecord): string {
-	try {
-		const resolved = parseMcpServerRegistration(name, record).transport;
-		return resolved.type === "stdio"
-			? "stdio\u0000"
-			: `${resolved.type}\u0000${resolved.url}`;
-	} catch {
-		// Preserve a best-effort identity for malformed entries so the editor can
-		// still repair them without requiring the entire settings file to parse.
-	}
-	const transport =
-		record.transport && typeof record.transport === "object"
-			? (record.transport as JsonRecord)
-			: undefined;
-	const url =
-		typeof transport?.url === "string"
-			? transport.url
-			: typeof record.url === "string"
-				? record.url
-				: "";
-	// Core's config-loader defaults a URL-based legacy record with no explicit
-	// type to SSE and maps the legacy "http" alias to streamableHttp; mirror
-	// both so an unchanged endpoint keeps the same identity.
-	const rawType = transport?.type ?? record.transportType ?? record.type;
-	const type = String(rawType ?? (url ? "sse" : "stdio")).trim();
-	const normalizedType = type === "http" ? "streamableHttp" : type;
-	return `${normalizedType}\u0000${url}`;
 }
 
 function removePathIfExists(
@@ -1347,6 +1306,13 @@ async function handleRoutineScheduleCommand(
 		}
 		return (reply.payload ?? {}) as Record<string, unknown>;
 	};
+	const assertScheduleProviderAvailable = async (providerId: unknown) => {
+		const { clineProviderStage } = await refreshDesktopFeatureFlags({
+			logger: ctx.logger,
+			telemetry: ctx.telemetry,
+		});
+		assertClineProviderAvailable(clineProviderStage, String(providerId ?? ""));
+	};
 	if (command === "list_routine_schedules") {
 		const [schedules, activeExecutions, upcomingRuns, lastExecutions] =
 			await Promise.all([
@@ -1410,12 +1376,14 @@ async function handleRoutineScheduleCommand(
 				"createSchedule requires name, timing, prompt, and workspace_root",
 			);
 		}
+		const providerId = asTrimmedString(args?.provider) ?? "cline";
+		await assertScheduleProviderAvailable(providerId);
 		const created = await clientCommand("schedule.create", {
 			name,
 			...timing,
 			prompt,
 			modelSelection: {
-				providerId: asTrimmedString(args?.provider) ?? "cline",
+				providerId,
 				modelId: asTrimmedString(args?.model) ?? CLINE_DEFAULT_MODEL_ID,
 			},
 			mode: readHubScheduleMode(args, "yolo"),
@@ -1443,13 +1411,15 @@ async function handleRoutineScheduleCommand(
 				"updateSchedule requires schedule_id, name, timing, prompt, and workspace_root",
 			);
 		}
+		const providerId = asTrimmedString(args?.provider) ?? "cline";
+		await assertScheduleProviderAvailable(providerId);
 		const reply = await clientCommand("schedule.update", {
 			scheduleId,
 			name,
 			...timing,
 			prompt,
 			modelSelection: {
-				providerId: asTrimmedString(args?.provider) ?? "cline",
+				providerId,
 				modelId: asTrimmedString(args?.model) ?? CLINE_DEFAULT_MODEL_ID,
 			},
 			...(mode === undefined ? {} : { mode }),
@@ -1476,6 +1446,15 @@ async function handleRoutineScheduleCommand(
 	if (command === "pause_routine_schedule") {
 		const reply = await clientCommand("schedule.disable", { scheduleId });
 		return { schedule: reply.schedule ?? null };
+	}
+	if (
+		command === "resume_routine_schedule" ||
+		command === "trigger_routine_schedule"
+	) {
+		const { schedule } = await clientCommand("schedule.get", { scheduleId });
+		await assertScheduleProviderAvailable(
+			(schedule as ScheduleRecord | undefined)?.modelSelection?.providerId,
+		);
 	}
 	if (command === "resume_routine_schedule") {
 		const reply = await clientCommand("schedule.enable", { scheduleId });
@@ -1543,9 +1522,19 @@ function resolveAgentConfigSearchPaths(workspaceRoot?: string): string[] {
 	return resolveSharedAgentConfigSearchPaths(workspaceRoot);
 }
 
+/**
+ * Workspace for a request that names none. Nobody picked the launch folder,
+ * so until it is trusted the chat workspace stands in for it.
+ */
+function defaultWorkspaceRoot(ctx: SidecarContext): string {
+	return isWorkspaceTrusted(ctx.localWorkspaceRoot)
+		? ctx.localWorkspaceRoot
+		: resolveChatWorkspacePath();
+}
+
 async function listHubSettings(
 	ctx: SidecarContext,
-	workspaceRoot: string = ctx.localWorkspaceRoot,
+	workspaceRoot: string = defaultWorkspaceRoot(ctx),
 ): Promise<CoreSettingsSnapshot> {
 	const hubClient = await ensureSharedHubClient(ctx);
 	const reply = await hubClient.command("settings.list", {
@@ -1572,8 +1561,8 @@ async function toggleHubSetting(
 	const hubClient = await ensureSharedHubClient(ctx);
 	const reply = await hubClient.command("settings.toggle", {
 		...input,
-		workspaceRoot: ctx.localWorkspaceRoot,
-		cwd: ctx.localWorkspaceRoot,
+		workspaceRoot: defaultWorkspaceRoot(ctx),
+		cwd: defaultWorkspaceRoot(ctx),
 	});
 	if (!reply.ok) {
 		throw new Error(
@@ -1586,7 +1575,7 @@ async function toggleHubSetting(
 async function listUserInstructionConfigs(
 	ctx: SidecarContext,
 	settingsSnapshot?: CoreSettingsSnapshot,
-	workspaceRoot: string = ctx.localWorkspaceRoot,
+	workspaceRoot: string = defaultWorkspaceRoot(ctx),
 ): Promise<JsonRecord> {
 	const hubSettings =
 		settingsSnapshot ?? (await listHubSettings(ctx, workspaceRoot));
@@ -1775,7 +1764,7 @@ async function listUserInstructionConfigs(
 			})),
 		],
 		hooks: loadHooks(),
-		mcp: readMcpServersResponse(),
+		mcp: await createHubMcpApi(await ensureSharedHubClient(ctx)).list(),
 		warnings,
 	};
 }
@@ -2260,6 +2249,14 @@ export async function handleCommand(
 	}
 
 	// ── Session data reading ──────────────────────────────────────────
+	if (command === "read_archived_cloud_messages") {
+		const sessionId = String(args?.sessionId ?? "").trim();
+		const cloud = getCloudSessionManager(ctx);
+		const messages = await cloud.readArchivedMessages(sessionId);
+		return messages === null
+			? null
+			: readSessionMessages(ctx, sessionId, 800, messages);
+	}
 	if (command === "resolve_artifact") {
 		const { sessionId, artifactId } = z
 			.object({
@@ -2377,6 +2374,8 @@ export async function handleCommand(
 			environmentId: binding.environmentId,
 			workspaceRoot: binding.workspaceRoot,
 			cwd: binding.workspaceRoot,
+			workspaceTrusted:
+				binding.kind !== "local" || isWorkspaceTrusted(binding.workspaceRoot),
 			homeDir: binding.remote?.homeDir ?? homedir(),
 			taskWorktreeRoot:
 				binding.kind === "local" ? taskWorktreesRoot() : undefined,
@@ -2407,6 +2406,12 @@ export async function handleCommand(
 			logger: ctx.logger,
 			telemetry: ctx.telemetry,
 		});
+		if (
+			!clineProviderCapabilities(snapshot.clineProviderStage).canUseConnectors
+		) {
+			// The status check uninstalls saved connectors in this stage.
+			void getComposioStatus({ logger: ctx.logger }).catch(() => undefined);
+		}
 		return {
 			...snapshot,
 			cloudAgents: isCloudAgentsEnabled({
@@ -3111,9 +3116,8 @@ export async function handleCommand(
 
 	// ── Provider management ────────────────────────────────────────────
 	if (command === "list_provider_catalog") {
-		const manager = new ProviderSettingsManager();
-		await ensureCustomProvidersLoaded(manager);
-		return await listLocalProviders(manager, { isClinePassEnabled: true });
+		const providers = createHubProvidersApi(await ensureSharedHubClient(ctx));
+		return await providers.list({ isClinePassEnabled: true });
 	}
 	if (command === "list_transcription_models") {
 		const manager = new ProviderSettingsManager();
@@ -3124,17 +3128,15 @@ export async function handleCommand(
 		);
 	}
 	if (command === "list_provider_models") {
-		const manager = new ProviderSettingsManager();
-		const providerId = String(args?.provider ?? "").trim();
-		return await getLocalProviderModels(
-			providerId,
-			manager.getProviderConfig(providerId, { includeKnownModels: false }),
-		);
+		const providers = createHubProvidersApi(await ensureSharedHubClient(ctx));
+		return await providers.listModels({
+			providerId: String(args?.provider ?? "").trim(),
+		});
 	}
 	if (command === "list_cline_recommended_models") {
-		// Tiered picker data (recommended / free / clinePass) with
-		// display-ready names; falls back to a bundled list offline.
-		return await fetchClineRecommendedModels();
+		return await createHubProvidersApi(
+			await ensureSharedHubClient(ctx),
+		).recommendedModels();
 	}
 	if (command === "create_streaming_transcription_session") {
 		const manager = new ProviderSettingsManager();
@@ -3272,86 +3274,28 @@ export async function handleCommand(
 		return result;
 	}
 	if (command === "save_provider_settings") {
-		const manager = new ProviderSettingsManager();
-		const providerId = String(args?.provider ?? "").trim();
-		const storageProviderId =
-			getProviderAuthHandler(providerId)?.storageProviderId ?? providerId;
-		const stored = manager.getProviderSettings(storageProviderId);
-		const previous = storageProviderId === "cline" ? stored : undefined;
-		const update = readProviderSettingsUpdate(args);
-		const apiKey = typeof args?.api_key === "string" ? args.api_key : undefined;
-		// A pasted key must replace a browser sign-in: credential resolution
-		// prefers OAuth tokens when both are stored, so leftover tokens would
-		// silently win over the new key and the panel would keep reporting
-		// "Signed in via browser" (mirrors the CLI's saveManualProviderApiKey).
-		// The account identity goes too; the key may belong to a different
-		// account, and the follow-up fetchMe re-establishes it. Re-saving a
-		// key with no sign-in to replace leaves the stored identity alone.
-		if (
-			apiKey?.trim() &&
-			getProviderAuthHandler(providerId) &&
-			update.auth === undefined &&
-			stored?.auth?.accessToken
-		) {
-			update.auth = {
-				accessToken: "",
-				refreshToken: "",
-				apiKey: "",
-				accountId: "",
-			};
-			if (storageProviderId !== providerId) {
-				await saveLocalProviderSettings(manager, {
-					providerId: storageProviderId,
-					apiKey,
-					auth: update.auth,
-				});
-			}
-		}
-		const saved = await saveLocalProviderSettings(manager, {
-			...update,
-			providerId,
+		const providers = createHubProvidersApi(await ensureSharedHubClient(ctx));
+		const { clineCredentialsChanged, ...saved } = await providers.saveSettings({
+			...readProviderSettingsUpdate(args),
+			providerId: String(args?.provider ?? "").trim(),
 			enabled: typeof args?.enabled === "boolean" ? args.enabled : undefined,
-			apiKey,
+			apiKey: typeof args?.api_key === "string" ? args.api_key : undefined,
 			baseUrl: typeof args?.base_url === "string" ? args.base_url : undefined,
 		});
-		if (!saved.enabled) {
-			// Cline Pass keeps its credentials under "cline", so removing only
-			// its own entry would leave the account signed in.
-			if (storageProviderId !== saved.providerId) {
-				await saveLocalProviderSettings(manager, {
-					providerId: storageProviderId,
-					enabled: false,
-				});
-			}
-			// Removing a providers.json entry lets the legacy import restore it
-			// from the extension's secrets.json on the next command unless those
-			// credentials go too. A failed write throws so the webview reports
-			// the sign-out as failed and resyncs.
-			clearLegacyProviderCredentials(storageProviderId);
+		if (clineCredentialsChanged) {
+			// Reset also notifies viewers; ordinary preference changes keep the view.
+			await resetCloudSessionManager(ctx);
 		}
-		if (storageProviderId === "cline") {
-			const current = manager.getProviderSettings(storageProviderId);
-			// Ordinary provider preferences must not interrupt cloud sessions.
-			if (
-				previous?.apiKey !== current?.apiKey ||
-				!isDeepStrictEqual(previous?.auth, current?.auth)
-			) {
-				await resetCloudSessionManager(ctx);
-			}
-		}
-		// Sign-out is a `save_provider_settings` that blanks the cline auth block
-		// (see signOut in webview settings/account-view.tsx), so this is the
-		// authoritative signal — it fires the moment credentials are cleared
-		// rather than waiting for the next account fetch.
 		if (saved.providerId === "cline" || saved.providerId === "cline-pass") {
-			syncAccountContextFromSettings(ctx, manager);
+			// Sign-out clears auth through this command rather than an account action.
+			// Update identity immediately instead of waiting for the next account fetch.
+			syncAccountContextFromSettings(ctx, new ProviderSettingsManager());
 		}
 		return saved;
 	}
 	if (command === "add_provider") {
-		const manager = new ProviderSettingsManager();
-		await ensureCustomProvidersLoaded(manager);
-		return await addLocalProvider(manager, {
+		const providers = createHubProvidersApi(await ensureSharedHubClient(ctx));
+		return await providers.add({
 			providerId: String(args?.provider_id ?? ""),
 			name: String(args?.name ?? ""),
 			baseUrl: String(args?.base_url ?? ""),
@@ -3387,11 +3331,9 @@ export async function handleCommand(
 		});
 	}
 	if (command === "update_provider_models") {
-		const providerId = String(args?.provider ?? "").trim();
-		const manager = new ProviderSettingsManager();
-		await ensureCustomProvidersLoaded(manager);
-		return await updateLocalProvider(manager, {
-			providerId,
+		const providers = createHubProvidersApi(await ensureSharedHubClient(ctx));
+		return await providers.updateModels({
+			providerId: String(args?.provider ?? "").trim(),
 			models: Array.isArray(args?.models)
 				? (args.models as string[])
 				: undefined,
@@ -3500,202 +3442,53 @@ export async function handleCommand(
 
 	// ── MCP server management ─────────────────────────────────────────
 	if (command === "list_mcp_servers") {
-		return readMcpServersResponse();
+		return await createHubMcpApi(await ensureSharedHubClient(ctx)).list();
 	}
+
 	if (command === "authorize_mcp_server_oauth") {
-		const name = String(args?.name ?? "").trim();
-		if (!name) throw new Error("server name is required");
-		const settingsPath = resolveMcpSettingsPath();
-		const registration = resolveMcpServerRegistration(name, {
-			filePath: settingsPath,
-		});
-		if (!registration) {
-			throw new Error(`unknown MCP server: ${name}`);
-		}
-		const wasDisabled = registration.disabled === true;
-		setMcpServerDisabled({ filePath: settingsPath, name, disabled: true });
-		try {
-			await runCancellableMcpOAuthAuthorization(
-				{
-					serverName: name,
-					filePath: settingsPath,
-					openUrl: openUrlInDefaultBrowser,
-				},
-				options?.connection,
-			);
-		} catch (error) {
-			if (!(error instanceof McpOAuthAuthorizationCancelledError)) {
-				throw error;
-			}
-			if (
-				shouldRestoreEnabledStateAfterOAuthCancellation(
-					wasDisabled,
-					error.reason,
-				)
-			) {
-				setMcpServerDisabled({
-					filePath: settingsPath,
-					name,
-					disabled: false,
-				});
-			}
-			return readMcpServersResponse();
-		}
-		setMcpServerDisabled({ filePath: settingsPath, name, disabled: false });
-		return readMcpServersResponse();
+		return runMcpOAuthAuthorization(
+			ctx,
+			String(args?.name ?? "").trim(),
+			options?.connection ?? ctx,
+			openUrlInDefaultBrowser,
+		);
 	}
 	if (command === "cancel_mcp_server_oauth") {
-		const name = String(args?.name ?? "").trim();
-		if (!name) throw new Error("server name is required");
-		cancelMcpOAuthAuthorizationForReason(name, "user");
-		return readMcpServersResponse();
+		cancelMcpOAuthAuthorization(
+			String(args?.name ?? "").trim(),
+			options?.connection ?? ctx,
+		);
+		return createHubMcpApi(await ensureSharedHubClient(ctx)).list();
 	}
+
 	if (command === "set_mcp_server_disabled") {
-		const name = String(args?.name ?? "").trim();
-		const disabled = Boolean(args?.disabled);
-		const path = ensureMcpSettingsFile();
-		if (disabled) {
-			cancelMcpOAuthAuthorizationForReason(name, "server-disabled");
-			setMcpServerDisabled({ filePath: path, name, disabled: true });
-			return readMcpServersResponse();
-		}
-		const registration = resolveMcpServerRegistration(name, { filePath: path });
-		if (!registration) {
-			throw new Error(`unknown MCP server: ${name}`);
-		}
-		if (registration.transport.type !== "stdio") {
-			setMcpServerDisabled({ filePath: path, name, disabled: true });
-			const probe = await probeMcpServerConnection({
-				serverName: name,
-				filePath: path,
-			});
-			if (!probe.connected) {
-				return readMcpServersResponse();
-			}
-		}
-		setMcpServerDisabled({ filePath: path, name, disabled: false });
-		return readMcpServersResponse();
+		const name = args?.name;
+		if (typeof name !== "string") throw new Error("server name is required");
+		return createHubMcpApi(await ensureSharedHubClient(ctx)).setDisabled(
+			name,
+			args?.disabled as boolean,
+		);
 	}
 	if (command === "upsert_mcp_server") {
-		const input =
-			args?.input && typeof args.input === "object"
-				? (args.input as JsonRecord)
-				: (args as JsonRecord);
-		const name = String(input.name ?? "").trim();
-		if (!name) throw new Error("server name is required");
-		const previousName = String(
-			input.previousName ?? input.previous_name ?? "",
-		).trim();
-		const transportType = String(
-			input.transportType ?? input.transport_type ?? "",
-		).trim();
-		const requestedDisabled = Boolean(input.disabled);
-		const isRemote = transportType !== "stdio";
-		const next: JsonRecord =
-			transportType === "stdio"
-				? {
-						transport: {
-							type: "stdio",
-							command: input.command,
-							args: input.args,
-							cwd: input.cwd,
-							env: input.env,
-						},
-						disabled: requestedDisabled,
-						metadata: input.metadata,
-					}
-				: {
-						transport: {
-							type: transportType,
-							url: input.url,
-							headers: input.headers,
-						},
-						disabled: requestedDisabled,
-						metadata: input.metadata,
-					};
-		const path = ensureMcpSettingsFile();
-		const { shouldProbeAfterSave } = updateMcpSettingsFileSync(
-			path,
-			(settings) => {
-				const servers = ((settings.mcpServers as JsonRecord | undefined) ??
-					{}) as JsonRecord;
-				// Preserve machine-managed fields the editor dialog doesn't expose:
-				// oauth tokens for remote servers and plugin-ownership metadata.
-				const existingName =
-					previousName && servers[previousName] ? previousName : name;
-				const existing = servers[existingName];
-				let existingTransportIdentity: string | undefined;
-				let existingWasEnabled = false;
-				if (existing && typeof existing === "object") {
-					const record = existing as JsonRecord;
-					existingTransportIdentity = mcpTransportIdentity(
-						existingName,
-						record,
-					);
-					existingWasEnabled = record.disabled !== true;
-				}
-				const nextTransportIdentity = mcpTransportIdentity(name, next);
-				const transportIdentityUnchanged =
-					existingTransportIdentity === nextTransportIdentity;
-				const shouldProbe = shouldProbeMcpServerAfterUpsert({
-					isRemote,
-					requestedDisabled,
-					existingWasEnabled,
-					transportIdentityUnchanged,
-				});
-				const upserted: JsonRecord = {
-					...next,
-					disabled: requestedDisabled || shouldProbe,
-				};
-				if (existing && typeof existing === "object") {
-					const record = existing as JsonRecord;
-					if (
-						upserted.metadata === undefined &&
-						record.metadata !== undefined
-					) {
-						upserted.metadata = record.metadata;
-					}
-					// OAuth tokens were issued for a specific endpoint; carrying them
-					// onto an edited transport or URL would send the old server's
-					// credentials to a different endpoint.
-					if (record.oauth !== undefined && transportIdentityUnchanged) {
-						upserted.oauth = record.oauth;
-					}
-					if (record.oauthClient !== undefined && transportIdentityUnchanged) {
-						upserted.oauthClient = record.oauthClient;
-					}
-				}
-				if (previousName && previousName !== name) {
-					delete servers[previousName];
-				}
-				servers[name] = upserted;
-				settings.mcpServers = servers;
-				return { shouldProbeAfterSave: shouldProbe };
-			},
+		const input = args?.input ?? args;
+		return createHubMcpApi(await ensureSharedHubClient(ctx)).upsert(
+			input as import("@cline/shared").McpServerConfigInput,
 		);
-		if (shouldProbeAfterSave) {
-			const probe = await probeMcpServerConnection({
-				serverName: name,
-				filePath: path,
-			});
-			if (probe.connected) {
-				setMcpServerDisabled({ filePath: path, name, disabled: false });
-			}
-		}
-		return readMcpServersResponse();
 	}
 	if (command === "delete_mcp_server") {
-		const path = ensureMcpSettingsFile();
-		updateMcpSettingsFileSync(path, (settings) => {
-			const servers = ((settings.mcpServers as JsonRecord | undefined) ??
-				{}) as JsonRecord;
-			delete servers[String(args?.name ?? "")];
-			settings.mcpServers = servers;
-		});
-		return readMcpServersResponse();
+		const name = args?.name;
+		if (typeof name !== "string") throw new Error("server name is required");
+		return createHubMcpApi(await ensureSharedHubClient(ctx)).delete(name);
 	}
 	if (command === "ensure_mcp_settings_file") {
-		return ensureMcpSettingsFile();
+		return (
+			await createHubMcpApi(await ensureSharedHubClient(ctx)).ensureSettings()
+		).settingsPath;
+	}
+	if (command === "inspect_mcp_server") {
+		const name = args?.name;
+		if (typeof name !== "string") throw new Error("server name is required");
+		return createHubMcpApi(await ensureSharedHubClient(ctx)).inspect(name);
 	}
 
 	// ── Git operations ─────────────────────────────────────────────────
@@ -3972,14 +3765,14 @@ export async function handleCommand(
 		return await listUserInstructionConfigs(
 			ctx,
 			undefined,
-			String(args?.workspacePath ?? "").trim() || ctx.localWorkspaceRoot,
+			String(args?.workspacePath ?? "").trim() || defaultWorkspaceRoot(ctx),
 		);
 	}
 	if (command === "list_plugin_commands") {
 		// Same workspace the session will execute in (handleSend), so the menu
 		// only offers commands that can actually run there.
 		const workspacePath =
-			String(args?.workspacePath ?? "").trim() || ctx.localWorkspaceRoot;
+			String(args?.workspacePath ?? "").trim() || defaultWorkspaceRoot(ctx);
 		return await listPluginCommands(
 			ctx,
 			workspacePath,
@@ -3994,15 +3787,20 @@ export async function handleCommand(
 		);
 	}
 	if (command === "install_marketplace_entry") {
-		const result = await installMarketplaceEntryForDesktopCommand(args);
+		const result = await installMarketplaceEntryForDesktopCommand(args, {
+			mcp: createHubMcpApi(await ensureSharedHubClient(ctx)),
+		});
 		return result;
 	}
 	if (command === "uninstall_marketplace_entry") {
-		const result = await uninstallMarketplaceEntryForDesktopCommand(args);
+		const result = await uninstallMarketplaceEntryForDesktopCommand(args, {
+			mcp: createHubMcpApi(await ensureSharedHubClient(ctx)),
+		});
 		return result;
 	}
 	if (command === "uninstall_local_primitive") {
 		const result = await uninstallLocalPrimitive(args, {
+			mcp: createHubMcpApi(await ensureSharedHubClient(ctx)),
 			workspaceRoot: ctx.localWorkspaceRoot,
 		});
 		return result;
@@ -4104,12 +3902,31 @@ export async function handleCommand(
 			};
 		}
 	}
+	if (command === "is_workspace_trusted") {
+		return isWorkspaceTrusted(String(args?.path ?? ""));
+	}
+	if (command === "trust_workspace") {
+		// Trusting a folder is the user's call, so only the desktop UI may make it.
+		if (!options?.connection?.data?.canApproveTools) {
+			throw new Error(
+				"trusting a workspace requires a trusted desktop connection",
+			);
+		}
+		const workspacePath = String(args?.path ?? "").trim();
+		if (!workspacePath) {
+			throw new Error("workspace path is required");
+		}
+		trustWorkspace(workspacePath);
+		return true;
+	}
 	if (command === "pick_workspace_directory") {
 		if (getCommandRuntimeBinding(ctx, args).kind === "ssh") return null;
 		return await pickWorkspaceDirectory();
 	}
 	if (command === "open_mcp_settings_file") {
-		const path = ensureMcpSettingsFile();
+		const path = (
+			await createHubMcpApi(await ensureSharedHubClient(ctx)).ensureSettings()
+		).settingsPath;
 		openFileInEditor(path);
 		return path;
 	}

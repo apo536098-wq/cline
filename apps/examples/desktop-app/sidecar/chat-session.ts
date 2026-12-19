@@ -40,6 +40,8 @@ import {
 	formatUserCommandBlock,
 	type SessionPluginIssue,
 } from "@cline/shared";
+import { isWorkspaceTrusted } from "@cline/shared/storage";
+import { assertClineProviderAvailable } from "../webview/lib/cline-provider-stage";
 import {
 	deleteMaterializedAttachments,
 	discardAllTrackedAttachments,
@@ -68,7 +70,10 @@ import {
 	requestSidecarAskQuestion,
 	sendEvent,
 } from "./context";
-import { isCloudAgentsEnabled } from "./feature-flags";
+import {
+	isCloudAgentsEnabled,
+	refreshDesktopFeatureFlags,
+} from "./feature-flags";
 import { readSessionManifest, sharedSessionDataDir } from "./paths";
 import { runPluginSlashCommand } from "./plugin-commands";
 import {
@@ -86,6 +91,21 @@ import type {
 	SessionRuntimeBinding,
 	SidecarContext,
 } from "./types";
+
+/** readConfig runs only in the removed stage, so other stages skip its lookups. */
+async function assertLocalProviderAvailable(
+	ctx: SidecarContext,
+	readConfig: () => JsonRecord | Promise<JsonRecord>,
+): Promise<void> {
+	const { clineProviderStage } = await refreshDesktopFeatureFlags({
+		logger: ctx.logger,
+		telemetry: ctx.telemetry,
+	});
+	assertClineProviderAvailable(
+		clineProviderStage,
+		readAliasedString(await readConfig(), "provider", "providerId"),
+	);
+}
 
 type SessionConnectionUpdate = Parameters<
 	ClineCore["updateSessionConnection"]
@@ -119,6 +139,7 @@ const WORKSPACE_RESTORE_BUSY_ERROR =
  */
 const BUILTIN_SLASH_COMMAND_NAMES = new Set(["compact", "fork", "team"]);
 
+const manualCompactions = new Map<string, AbortController>();
 const FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS = 64_000;
 const COMPACT_WHILE_RUNNING_MESSAGE =
 	"Cannot compact while a response is in progress. Try again once the current turn finishes.";
@@ -134,6 +155,7 @@ async function compactSession(
 	manager: ClineCore,
 	sessionId: string,
 	config: JsonRecord,
+	abortSignal: AbortSignal,
 ): Promise<string> {
 	if ((await manager.get(sessionId))?.status === "running") {
 		return COMPACT_WHILE_RUNNING_MESSAGE;
@@ -168,6 +190,7 @@ async function compactSession(
 		},
 		{ mode: "manual" },
 	);
+	abortSignal.throwIfAborted();
 	const result = await compact?.({
 		agentId: "cline-desktop",
 		conversationId: sessionId,
@@ -175,7 +198,7 @@ async function compactSession(
 		iteration: 0,
 		messages: conversationMessages,
 		apiMessages: conversationMessages,
-		abortSignal: new AbortController().signal,
+		abortSignal,
 		systemPrompt: "",
 		tools: [],
 		model: {
@@ -187,6 +210,7 @@ async function compactSession(
 			},
 		},
 	});
+	abortSignal.throwIfAborted();
 	if (!result?.messages) {
 		return "No compaction needed.";
 	}
@@ -997,6 +1021,27 @@ function getSessionManager(
 		.sessionManager;
 }
 
+/**
+ * The webview shows the trust prompt, but only in the chat pane. This keeps a
+ * session from starting in an untrusted local folder from anywhere else.
+ */
+function assertWorkspaceTrusted(
+	binding: Pick<SessionRuntimeBinding, "kind">,
+	config: JsonRecord,
+): void {
+	if (binding.kind !== "local") return;
+	for (const value of [
+		config.cwd,
+		config.workspaceRoot,
+		config.workspace_root,
+	]) {
+		const workspacePath = typeof value === "string" ? value.trim() : "";
+		if (workspacePath && !isWorkspaceTrusted(workspacePath)) {
+			throw new Error(`Workspace is not trusted: ${workspacePath}`);
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Chat session action handlers
 // ---------------------------------------------------------------------------
@@ -1006,12 +1051,15 @@ async function handleStart(
 	request: ChatSessionCommandRequest,
 ): Promise<unknown> {
 	if (!request.config) throw new Error("config is required");
+	const startConfig = request.config;
+	await assertLocalProviderAvailable(ctx, () => startConfig);
 	const binding = getSessionRuntimeBinding(
 		ctx,
 		undefined,
 		readEnvironmentId(request.config),
 	);
 	const manager = binding.sessionManager;
+	assertWorkspaceTrusted(binding, request.config);
 	const config =
 		binding.kind === "ssh"
 			? await withRemoteProviderCredentials(request.config)
@@ -1612,6 +1660,15 @@ async function handleSendOnce(
 		readEnvironmentId(request.config),
 	);
 	const manager = binding.sessionManager;
+	// Before any provider switch tears down the running session.
+	await assertLocalProviderAvailable(ctx, async () =>
+		mergeSessionConfig(
+			session?.config ?? {
+				provider: (await manager.get(sessionId))?.provider,
+			},
+			request.config ?? {},
+		),
+	);
 	const lockedWorkspaceKey = workspacePathKey(
 		session?.config ?? request.config,
 	);
@@ -1631,7 +1688,14 @@ async function handleSendOnce(
 	// The handler's reply goes to the webview as a toast and
 	// only its `submitPrompt` (if any) reaches the model.
 	const commandName = prompt.match(/^\/(\S+)/)?.[1]?.toLowerCase();
+	if (manualCompactions.has(sessionId)) {
+		throw new Error(
+			"Compaction is in progress. Stop it before sending another message.",
+		);
+	}
 	if (commandName === "compact") {
+		const controller = new AbortController();
+		manualCompactions.set(sessionId, controller);
 		let text: string;
 		try {
 			text = session?.busy
@@ -1643,9 +1707,14 @@ async function handleSendOnce(
 						request.config
 							? mergeSessionConfig(session?.config ?? {}, request.config)
 							: (session?.config ?? {}),
+						controller.signal,
 					);
 		} catch (error) {
-			text = `Compaction failed: ${error instanceof Error ? error.message : String(error)}`;
+			text = controller.signal.aborted
+				? "Compaction cancelled."
+				: `Compaction failed: ${error instanceof Error ? error.message : String(error)}`;
+		} finally {
+			manualCompactions.delete(sessionId);
 		}
 		sendEvent(ctx, "chat_command_output", {
 			sessionId,
@@ -1958,6 +2027,7 @@ async function handleStop(
 	const sessionId = request.sessionId?.trim();
 	if (!sessionId) throw new Error("sessionId is required");
 	cancelHubReconnect(sessionId);
+	manualCompactions.get(sessionId)?.abort();
 	cancelSidecarMistakeQuestions(ctx, sessionId, "Session stopped");
 	await getSessionManager(ctx, sessionId, request.config).stop(sessionId);
 	const session = ctx.liveSessions.get(sessionId);
@@ -1975,6 +2045,11 @@ async function handleAbort(
 	const sessionId = request.sessionId?.trim();
 	if (!sessionId) throw new Error("sessionId is required");
 	cancelHubReconnect(sessionId);
+	const compaction = manualCompactions.get(sessionId);
+	if (compaction) {
+		compaction.abort();
+		return { sessionId, ok: true };
+	}
 	cancelSidecarMistakeQuestions(ctx, sessionId, "Run aborted");
 	await getSessionManager(ctx, sessionId, request.config).abort(
 		sessionId,
@@ -2111,6 +2186,7 @@ async function handleForkUnlocked(
 			request.config?.cwd ||
 			"",
 	};
+	assertWorkspaceTrusted(binding, baseForkConfig);
 	const forkConfig =
 		binding.kind === "ssh"
 			? await withRemoteProviderCredentials(baseForkConfig)
@@ -2245,6 +2321,7 @@ async function handleReset(
 	const sessionId = request.sessionId?.trim();
 	if (sessionId) {
 		cancelHubReconnect(sessionId);
+		manualCompactions.get(sessionId)?.abort();
 		cancelSidecarMistakeQuestions(ctx, sessionId, "Session reset");
 		const session = ctx.liveSessions.get(sessionId);
 		if (
@@ -2285,11 +2362,13 @@ async function handleRestoreCheckpoint(
 			requestedConfig.workspaceRoot.trim()) ||
 		"";
 	if (!cwd) throw new Error("config.cwd or config.workspaceRoot is required");
+	await assertLocalProviderAvailable(ctx, () => requestedConfig);
 	const binding = getSessionRuntimeBinding(
 		ctx,
 		sourceSessionId,
 		readEnvironmentId(requestedConfig),
 	);
+	assertWorkspaceTrusted(binding, requestedConfig);
 	const manager = binding.sessionManager;
 	const config =
 		binding.kind === "ssh"
@@ -2648,6 +2727,7 @@ export async function handleChatSessionCommand(
 		switch (request.operation) {
 			case "prepare":
 				return handlePrepareHandoff(ctx, request, async (messages, config) => {
+					await assertLocalProviderAvailable(ctx, () => config);
 					const connection = buildSessionConnectionUpdate(
 						await withRemoteProviderCredentials(config),
 					);

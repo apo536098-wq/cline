@@ -13,6 +13,7 @@ import { WorkspaceProvider } from "@/contexts/workspace-context";
 import { getInitialChatConfig } from "@/hooks/chat-session/constants";
 import { PromptDraftCache, usePromptDraft } from "@/hooks/use-prompt-draft";
 import type { ChatSessionStatus } from "@/lib/chat-schema";
+import { clineProviderCapabilities as realCapabilities } from "@/lib/cline-provider-stage";
 import { desktopClient } from "@/lib/desktop-client";
 import {
 	MODEL_SELECTION_STORAGE_KEY,
@@ -112,6 +113,18 @@ vi.mock("@/lib/streaming-transcription", () => ({
 }));
 
 vi.mock("@/hooks/use-toast", () => ({ toast: toastMock }));
+const stageFlags = vi.hoisted(() => ({
+	stage: undefined as { stage: "removed" } | undefined,
+}));
+vi.mock("@/hooks/use-feature-flags", () => ({
+	useFeatureFlags: () => ({
+		clineProviderStage: stageFlags.stage,
+		capabilities: realCapabilities(stageFlags.stage),
+	}),
+}));
+afterEach(() => {
+	stageFlags.stage = undefined;
+});
 
 let container: HTMLDivElement;
 let root: Root;
@@ -206,6 +219,7 @@ async function renderVoiceComposer({
 	promptVersion = 0,
 	status = "idle",
 	readOnly = false,
+	placeholder,
 	executionTarget,
 	onAttachFiles = vi.fn(),
 	sessionId,
@@ -222,6 +236,7 @@ async function renderVoiceComposer({
 	promptVersion?: number;
 	status?: ChatSessionStatus;
 	readOnly?: boolean;
+	placeholder?: string;
 	executionTarget?: "cloud" | "local";
 	onAttachFiles?: Parameters<typeof ChatInputBar>[0]["onAttachFiles"];
 	sessionId?: string;
@@ -237,6 +252,7 @@ async function renderVoiceComposer({
 						environmentId="local"
 						workspaceRoot="/workspace/cline"
 						readOnly={readOnly}
+						placeholder={placeholder}
 						cloudHandoffAvailable={cloudHandoffAvailable}
 						executionTarget={executionTarget}
 						sessionId={sessionId}
@@ -636,6 +652,32 @@ describe("ChatInputBar", () => {
 		expect(container.textContent).not.toContain("Old skill");
 		expect(container.textContent).toContain("New workflow");
 		expect(container.textContent).toContain("Plugin suggestion");
+	});
+
+	it("uses caller placeholder text while preserving defaults and repository prompts", async () => {
+		await renderVoiceComposer({
+			status: "starting",
+			placeholder: "Custom prompt",
+		});
+		const textarea = container.querySelector("textarea");
+		expect(textarea?.placeholder).toBe("Custom prompt");
+		await renderVoiceComposer({
+			executionTarget: "cloud",
+			placeholder: "Custom prompt",
+		});
+		expect(textarea?.placeholder).toBe("Choose a repository");
+		await renderVoiceComposer({ status: "starting" });
+		expect(textarea?.placeholder).toBe(
+			"Agent is working... submit to queue another message",
+		);
+		await renderVoiceComposer({ status: "running" });
+		expect(textarea?.placeholder).toBe(
+			"Agent is working... submit to queue another message",
+		);
+		await renderVoiceComposer();
+		expect(textarea?.placeholder).toBe(
+			"Enter your question or type / for commands or @ for context",
+		);
 	});
 
 	it("prevents sending from a read-only session", async () => {
@@ -1538,6 +1580,7 @@ describe("ChatInputBar", () => {
 			onSend,
 			prompt: "external replacement",
 			promptVersion: 1,
+			placeholder: "Custom prompt",
 		});
 		expect(textarea?.value).toBe("external replacement");
 		expect(textarea?.readOnly).toBe(true);
@@ -1814,6 +1857,12 @@ describe("ChatInputBar", () => {
 	});
 
 	it("preserves an explicit High selection across capability and status updates", async () => {
+		loadProviderModelCatalogMock.mockResolvedValue({
+			providers: [],
+			enabledProviderIds: ["cline"],
+			providerModels: { cline: ["test-model"] },
+			providerReasoningModels: { cline: ["test-model"] },
+		});
 		const onReasoningChange = vi.fn();
 		const render = async (status: ChatSessionStatus) => {
 			await act(async () => {
@@ -1874,7 +1923,7 @@ describe("ChatInputBar", () => {
 			subscribeToProviderModelsMock.mock.calls[0]?.[0];
 		await act(async () => {
 			providerModelsListener?.("cline", [
-				{ id: "test-model", name: "Refreshed model" },
+				{ id: "test-model", name: "Refreshed model", supportsReasoning: true },
 			]);
 		});
 		await vi.waitFor(() => {
@@ -1882,7 +1931,7 @@ describe("ChatInputBar", () => {
 				'[aria-label="Thinking level"]',
 			);
 			expect(trigger?.textContent).toContain("High");
-			expect(trigger?.disabled).toBe(true);
+			expect(trigger?.disabled).toBe(false);
 			expect(
 				trigger?.querySelector('[data-slot="select-value"]')?.parentElement
 					?.className,
@@ -2092,7 +2141,10 @@ describe("ChatInputBar", () => {
 		).toEqual({ cline: "high" });
 	});
 
-	it("seeds an unset thinking level from the remembered provider choice instead of Low", async () => {
+	it.each([
+		"medium",
+		"max",
+	] as const)("seeds an unset thinking level from the remembered provider choice (%s) instead of Low", async (remembered) => {
 		loadProviderModelCatalogMock.mockResolvedValue({
 			providers: [],
 			enabledProviderIds: ["cline"],
@@ -2101,7 +2153,7 @@ describe("ChatInputBar", () => {
 		});
 		window.localStorage.setItem(
 			REASONING_SELECTION_STORAGE_KEY,
-			JSON.stringify({ cline: "medium", anthropic: "high" }),
+			JSON.stringify({ cline: remembered, anthropic: "high" }),
 		);
 		const onReasoningChange = vi.fn();
 		await act(async () => {
@@ -2145,7 +2197,7 @@ describe("ChatInputBar", () => {
 		await vi.waitFor(() => {
 			expect(onReasoningChange).toHaveBeenCalledWith({
 				thinking: true,
-				reasoningEffort: "medium",
+				reasoningEffort: remembered,
 			});
 		});
 		expect(onReasoningChange).not.toHaveBeenCalledWith({
@@ -2223,6 +2275,72 @@ describe("ChatInputBar", () => {
 			expect(onReasoningChange).toHaveBeenCalledWith({
 				thinking: true,
 				reasoningEffort: "high",
+			});
+		});
+	});
+
+	it("clears a thinking level carried over to a model without reasoning support", async () => {
+		loadProviderModelCatalogMock.mockResolvedValue({
+			providers: [],
+			enabledProviderIds: ["cline", "ollama"],
+			providerModels: { cline: ["test-model"], ollama: ["local-model"] },
+			providerReasoningModels: { cline: ["test-model"], ollama: [] },
+		});
+		const onReasoningChange = vi.fn();
+		const renderBar = (provider: string, model: string) =>
+			act(async () => {
+				root.render(
+					<WorkspaceProvider value={workspaceValue}>
+						<ChatInputBar
+							attachments={[]}
+							environmentId="local"
+							gitBranch="main"
+							mode="act"
+							model={model}
+							onAbort={vi.fn()}
+							onAttachFiles={vi.fn()}
+							onEditPromptInQueue={vi.fn()}
+							onListGitBranches={vi.fn(async () => ({
+								current: "main",
+								branches: ["main"],
+							}))}
+							onModeToggle={vi.fn()}
+							onModelChange={vi.fn()}
+							onPromptInputChange={vi.fn()}
+							onProviderChange={vi.fn()}
+							onReasoningChange={onReasoningChange}
+							onRemoveAttachment={vi.fn()}
+							onSend={vi.fn()}
+							onSteerPromptInQueue={vi.fn()}
+							onSwitchGitBranch={vi.fn(async () => true)}
+							onRemovePromptInQueue={vi.fn()}
+							promptDraft={{ version: 0, value: "" }}
+							promptsInQueue={[]}
+							provider={provider}
+							reasoningEffort="low"
+							status="idle"
+							summary={{ toolCalls: 0, tokensIn: 0, tokensOut: 0 }}
+							thinking
+						/>
+					</WorkspaceProvider>,
+				);
+			});
+
+		await renderBar("cline", "test-model");
+		await vi.waitFor(() => {
+			expect(
+				container.querySelector<HTMLButtonElement>(
+					'[aria-label="Thinking level"]',
+				)?.disabled,
+			).toBe(false);
+		});
+		expect(onReasoningChange).not.toHaveBeenCalled();
+
+		await renderBar("ollama", "local-model");
+		await vi.waitFor(() => {
+			expect(onReasoningChange).toHaveBeenCalledWith({
+				thinking: undefined,
+				reasoningEffort: undefined,
 			});
 		});
 	});
@@ -2710,7 +2828,12 @@ describe("ChatInputBar", () => {
 		expect(optionLabels[2]).toContain("Other Model");
 	});
 
-	it("opens model settings from the provider picker's set-up row", async () => {
+	it.each([
+		[undefined, ["Cline", "Cline Pass", "Set up another provider"]],
+		// The saved Cline choice stays so its send fails visibly instead of switching.
+		[{ stage: "removed" as const }, ["Cline", "Set up another provider"]],
+	])("opens model settings from the provider picker's set-up row (stage %o)", async (stage, expected) => {
+		stageFlags.stage = stage;
 		loadProviderModelCatalogMock.mockResolvedValue({
 			providers: [],
 			enabledProviderIds: ["cline", "cline-pass"],
@@ -2775,13 +2898,9 @@ describe("ChatInputBar", () => {
 		const options = [...(panel?.querySelectorAll('[role="option"]') ?? [])];
 		// Both Cline entries list (one sign-in configures both); the set-up
 		// row trails the real providers.
-		expect(options.map((option) => option.textContent)).toEqual([
-			"Cline",
-			"Cline Pass",
-			"Set up another provider",
-		]);
+		expect(options.map((option) => option.textContent)).toEqual(expected);
 
-		await act(async () => (options[2] as HTMLButtonElement).click());
+		await act(async () => (options.at(-1) as HTMLButtonElement).click());
 		expect(onOpenModelSettings).toHaveBeenCalledTimes(1);
 		expect(onProviderChange).not.toHaveBeenCalled();
 		// The row is an action, not a selection: the trigger still shows Cline.
@@ -3532,7 +3651,9 @@ describe("ChatInputBar token ring", () => {
 		expect(ring?.classList.contains("size-3.5")).toBe(true);
 		expect(ring?.getAttribute("height")).toBe("22");
 		expect(ring?.getAttribute("width")).toBe("22");
-		const progressCircle = trigger?.querySelector("circle.stroke-red-500");
+		const progressCircle = trigger?.querySelector(
+			"circle.stroke-cline-ui-error-text",
+		);
 		expect(progressCircle?.getAttribute("stroke-width")).toBe("4");
 		const circumference = 2 * Math.PI * 8.5;
 		expect(
@@ -3570,13 +3691,17 @@ describe("ChatInputBar token ring", () => {
 			{ toolCalls: 0, tokensIn: 500, tokensOut: 0 },
 			1000,
 		);
-		expect(warning?.querySelector("circle.stroke-orange-500")).not.toBeNull();
+		expect(
+			warning?.querySelector("circle.stroke-cline-ui-warning-text"),
+		).not.toBeNull();
 
 		const critical = await renderTokenUsage(
 			{ toolCalls: 0, tokensIn: 750, tokensOut: 0 },
 			1000,
 		);
-		expect(critical?.querySelector("circle.stroke-red-500")).not.toBeNull();
+		expect(
+			critical?.querySelector("circle.stroke-cline-ui-error-text"),
+		).not.toBeNull();
 	});
 
 	it("opens only supported usage details on click", async () => {
@@ -3634,7 +3759,9 @@ describe("ChatInputBar token ring", () => {
 			},
 			128_000,
 		);
-		const progressCircle = trigger?.querySelector("circle.stroke-red-500");
+		const progressCircle = trigger?.querySelector(
+			"circle.stroke-cline-ui-error-text",
+		);
 		expect(progressCircle?.getAttribute("stroke-dashoffset")).toBe("0");
 	});
 });

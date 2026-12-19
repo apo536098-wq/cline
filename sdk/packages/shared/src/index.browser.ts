@@ -1,5 +1,18 @@
 export * from "./agent";
 export * from "./agents";
+export {
+	CLINE_CREDIT_PURCHASES_ENDED,
+	CLINE_PASS_CLOSED,
+	CLINE_PROVIDER_ANNOUNCEMENT_URL,
+	CLINE_PROVIDER_END_DATE,
+	CLINE_PROVIDER_REFUNDS_URL,
+	type ClineProviderStage,
+	type ClineProviderStageNotice,
+	clineProviderCapabilities,
+	clineProviderStageNotice,
+	clineProviderStageTitle,
+	resolveClineProviderStage,
+} from "./cline-provider-stage";
 export type {
 	ConnectorAuthorizationDecision,
 	ConnectorAuthorizationRequest,
@@ -256,12 +269,19 @@ export {
 	USER_REJECTED_TOOL_REASON,
 } from "./llms/tools";
 export type { StreamingAudioTranscriptionSession } from "./llms/transcription";
+export * from "./local-models";
 export {
 	type BasicLogger,
 	type BasicLogMetadata,
 	noopBasicLogger,
 } from "./logging/logger";
 export * from "./mcp";
+export type {
+	McpServerConfigInput,
+	McpServerConfigView,
+	McpServerInspection,
+	McpServersResponse,
+} from "./mcp-management";
 export { getErrorCode, getErrorMessage } from "./parse/error";
 export {
 	normalizeJsonLikeStringsForSchema,
@@ -322,7 +342,10 @@ export {
 	resolveProviderApiKeyOptional,
 	resolveProviderLocalCli,
 } from "./provider-auth";
-export { CLINE_DEFAULT_MODEL_ID } from "./providers/defaults";
+export {
+	ANTHROPIC_DEFAULT_MODEL_ID,
+	CLINE_DEFAULT_MODEL_ID,
+} from "./providers/defaults";
 export { isClineProvider } from "./providers/utils";
 export { REMOTE_URI_SCHEME } from "./remote-config/constants";
 export type {
@@ -407,6 +430,7 @@ export type {
 	ProviderOAuthLoginResponse,
 	ProviderProtocol,
 	ProviderSettingsActionRequest,
+	ProviderSettingsObjectPatch,
 	RuntimeLoggerConfig,
 	SaveProviderSettingsActionRequest,
 	VoiceInputSelection,
@@ -535,5 +559,4 @@ export { createTool } from "./tools/create";
 export { AUTH_ERROR_PATTERNS, isLikelyAuthError } from "./types/auth";
 // VCR is Node-only (uses node:fs, node:path), excluded from browser build
 export type { VcrRecording } from "./types/vcr";
-
 export * from "./ux-verifier";

@@ -3,8 +3,10 @@
 import type { PluginCommandCatalog } from "@cline/core";
 
 import {
+	ANTHROPIC_DEFAULT_MODEL_ID,
 	CLINE_DEFAULT_MODEL_ID,
 	formatDisplayUserInput,
+	isLocalRuntime,
 } from "@cline/shared/browser";
 import {
 	AgentComposer,
@@ -43,8 +45,10 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { useWorkspace } from "@/contexts/workspace-context";
 import type { PromptInQueue } from "@/hooks/chat-session/types";
+import { useFeatureFlags } from "@/hooks/use-feature-flags";
 import { toast } from "@/hooks/use-toast";
 import type { ChatSessionConfig, ChatSessionStatus } from "@/lib/chat-schema";
+import { isClineManagedProvider } from "@/lib/cline-provider-stage";
 import { imageFilesFromClipboard } from "@/lib/clipboard-images";
 import { cloudRepositoryLabel } from "@/lib/cloud-repositories";
 import {
@@ -62,7 +66,6 @@ import {
 	imageAttachmentMediaType,
 	isSupportedImageAttachment,
 } from "@/lib/image-attachments";
-import { isLocalRuntime } from "@/lib/local-models";
 import {
 	MODEL_SELECTION_CHANGED_EVENT,
 	type ModelSelectionChangedDetail,
@@ -181,17 +184,19 @@ export function buildUserInstructionSlashCommands(
 
 const FALLBACK_PROVIDER_MODELS: Record<string, string[]> = {
 	cline: [CLINE_DEFAULT_MODEL_ID],
-	anthropic: ["claude-sonnet-4-6"],
+	// Anthropic's own API expects bare ids, so use the Anthropic-format
+	// equivalent of CLINE_DEFAULT_MODEL_ID rather than the prefixed id.
+	anthropic: [ANTHROPIC_DEFAULT_MODEL_ID],
 	"openai-native": ["gpt-5.5"],
-	openrouter: ["anthropic/claude-sonnet-4.6"],
+	openrouter: [CLINE_DEFAULT_MODEL_ID],
 	gemini: ["gemini-3-pro-latest"],
 };
 
 const FALLBACK_PROVIDER_REASONING_MODELS: Record<string, string[]> = {
 	cline: [CLINE_DEFAULT_MODEL_ID],
-	anthropic: ["claude-sonnet-4-6"],
+	anthropic: [ANTHROPIC_DEFAULT_MODEL_ID],
 	"openai-native": ["gpt-5.5"],
-	openrouter: ["anthropic/claude-sonnet-4.6"],
+	openrouter: [CLINE_DEFAULT_MODEL_ID],
 	gemini: ["gemini-3-pro-latest"],
 };
 
@@ -212,6 +217,7 @@ const EFFORT_LEVELS: ReasoningEffortOption[] = [
 	{ label: "Medium", value: "medium" },
 	{ label: "High", value: "high" },
 	{ label: "Extra", value: "xhigh" },
+	{ label: "Max", value: "max" },
 ];
 const PROMPT_INPUT_COLLAPSED_ROWS = 1;
 const PROMPT_INPUT_EXPANDED_ROWS = 2;
@@ -324,6 +330,8 @@ type ChatInputBarProps = {
 	readOnly?: boolean;
 	cloudHandoffAvailable?: boolean;
 	status: ChatSessionStatus;
+	placeholder?: string;
+	isCompacting?: boolean;
 	hasRunningAgents?: boolean;
 	provider: string;
 	model: string;
@@ -382,6 +390,8 @@ function ChatInputBarImpl({
 	readOnly = false,
 	cloudHandoffAvailable = false,
 	status,
+	placeholder,
+	isCompacting = false,
 	hasRunningAgents = false,
 	provider,
 	model,
@@ -930,6 +940,15 @@ function ChatInputBarImpl({
 		},
 		[modelSupportsReasoning, onReasoningChange, provider],
 	);
+
+	// A level carried over from another model would still be sent while the
+	// picker is disabled, and providers such as Ollama reject thinking on a
+	// model without it.
+	useEffect(() => {
+		if (modelSupportsReasoning === false && (thinking || reasoningEffort)) {
+			onReasoningChange({ thinking: undefined, reasoningEffort: undefined });
+		}
+	}, [modelSupportsReasoning, onReasoningChange, reasoningEffort, thinking]);
 
 	const seededReasoningProviderRef = useRef<string | null>(null);
 	useEffect(() => {
@@ -1502,15 +1521,18 @@ function ChatInputBarImpl({
 									? "Transcribing voice input…"
 									: needsCloudRepository
 										? "Choose a repository"
-										: isBusy && variant !== "welcome"
-											? promptsInQueue.length > 0
-												? "Agent is working... submit to queue another message, or Enter to send the first message from the queue"
-												: "Agent is working... submit to queue another message"
-											: executionTarget === "cloud"
-												? "Describe what Cline should do in this repository."
-												: variant === "welcome"
-													? "Ask to make changes, @mention files, reference #PRs, or run /commands."
-													: "Enter your question or type / for commands or @ for context"
+										: (placeholder ??
+											(isBusy && variant !== "welcome"
+												? isCompacting
+													? "Compacting... click Stop to cancel"
+													: promptsInQueue.length > 0
+														? "Agent is working... submit to queue another message, or Enter to send the first message from the queue"
+														: "Agent is working... submit to queue another message"
+												: executionTarget === "cloud"
+													? "Describe what Cline should do in this repository."
+													: variant === "welcome"
+														? "Ask to make changes, @mention files, reference #PRs, or run /commands."
+														: "Enter your question or type / for commands or @ for context"))
 							}
 							readOnly={speechInputActive || readOnly}
 							ref={promptInputRef}
@@ -1923,16 +1945,33 @@ const ModelSelector = memo(function ModelSelector({
 				// Keep the current list when the refresh fails.
 			});
 	}, [applyProviderModels, includeCloudModels, normalizedProvider]);
+	const clineRemoved = !useFeatureFlags().capabilities.canUseClineProvider;
 	const visibleProviderModels = useMemo(() => {
 		const next: Record<string, string[]> = {};
 		for (const providerId of enabledProviderIds) {
 			if (allowedProviderIds && !allowedProviderIds.includes(providerId)) {
 				continue;
 			}
+			if (
+				clineRemoved &&
+				!includeCloudModels &&
+				isClineManagedProvider(providerId) &&
+				// Keep a saved Cline choice so its send fails visibly instead of switching.
+				providerId !== normalizedProvider
+			) {
+				continue;
+			}
 			next[providerId] = providerModels[providerId] ?? [];
 		}
 		return next;
-	}, [allowedProviderIds, enabledProviderIds, providerModels]);
+	}, [
+		allowedProviderIds,
+		clineRemoved,
+		enabledProviderIds,
+		includeCloudModels,
+		normalizedProvider,
+		providerModels,
+	]);
 	const providers = useMemo(
 		() => Object.keys(visibleProviderModels),
 		[visibleProviderModels],

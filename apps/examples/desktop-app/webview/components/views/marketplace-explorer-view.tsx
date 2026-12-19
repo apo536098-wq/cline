@@ -25,6 +25,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
+import { useFeatureFlags } from "@/hooks/use-feature-flags";
 import { fetchComposioStatus } from "@/lib/composio";
 import { desktopClient, openExternalUrl } from "@/lib/desktop-client";
 import {
@@ -246,7 +247,7 @@ function useMarketplaceDirectory(): MarketplaceDirectory {
 			const result = await desktopClient.invoke<MarketplaceInstallResult>(
 				"install_marketplace_entry",
 				{ entry },
-				{ timeoutMs: INSTALL_TIMEOUT_MS },
+				{ timeoutMs: entry.type === "mcp" ? null : INSTALL_TIMEOUT_MS },
 			);
 			setEntryState(entry, { status: "installed", message: result.message });
 			setInstalledKeys((prev) => new Set(prev).add(key));
@@ -272,7 +273,7 @@ function useMarketplaceDirectory(): MarketplaceDirectory {
 			const result = await desktopClient.invoke<MarketplaceInstallResult>(
 				"uninstall_marketplace_entry",
 				{ entry },
-				{ timeoutMs: INSTALL_TIMEOUT_MS },
+				{ timeoutMs: entry.type === "mcp" ? null : INSTALL_TIMEOUT_MS },
 			);
 			setEntryState(entry, { status: "uninstalled", message: result.message });
 			setInstalledKeys((prev) => {
@@ -599,7 +600,10 @@ export function MarketplaceExplorerView({
 	);
 	const [selectedTag, setSelectedTag] = useState<string | null>(null);
 	const [selectedKey, setSelectedKey] = useState<string | null>(null);
-	const [connectorsAvailable, setConnectorsAvailable] = useState(false);
+	const { capabilities } = useFeatureFlags();
+	const [connectorsEntitled, setConnectorsAvailable] = useState(false);
+	const connectorsAvailable =
+		connectorsEntitled && capabilities.canUseConnectors;
 	const [connectorCount, setConnectorCount] = useState<number | null>(null);
 	useEffect(() => {
 		let cancelled = false;

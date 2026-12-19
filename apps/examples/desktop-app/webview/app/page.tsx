@@ -16,6 +16,7 @@ import {
 } from "react";
 import { AgentHeader } from "@/components/agent-header";
 import { AgentSidebar } from "@/components/agent-sidebar";
+import { ClineProviderStageNotice } from "@/components/cline-provider-stage-notice";
 import { HubStartupScreen } from "@/components/hub-startup-screen";
 import { HubUpdateRequiredDialog } from "@/components/hub-update-required-dialog";
 import { QuitHoldHandler } from "@/components/quit-hold-handler";
@@ -50,6 +51,10 @@ import { EnvironmentSelector } from "@/components/views/chat/environment-selecto
 import { RemoteDirectoryPicker } from "@/components/views/chat/remote-directory-picker";
 import { WelcomeScreen } from "@/components/views/chat/welcome-chat";
 import { WelcomeSetupNotice } from "@/components/views/chat/welcome-setup-notice";
+import {
+	useWorkspaceTrust,
+	WorkspaceTrustGate,
+} from "@/components/views/chat/workspace-trust-gate";
 import type { OnboardingStep } from "@/components/views/onboarding/onboarding-view";
 import { ExportDiagnosticsDialog } from "@/components/views/settings/export-diagnostics-dialog";
 import type { SettingsSection } from "@/components/views/settings/sections";
@@ -68,6 +73,7 @@ import {
 } from "@/hooks/chat-session/constants";
 import { checkForUpdateAndNotify, useAppUpdate } from "@/hooks/use-app-update";
 import { useChatSession } from "@/hooks/use-chat-session";
+import { useFeatureFlags } from "@/hooks/use-feature-flags";
 import { useHubStartup } from "@/hooks/use-hub-startup";
 import { PromptDraftCache, usePromptDraft } from "@/hooks/use-prompt-draft";
 import { useRemoteEnvironmentBootstrap } from "@/hooks/use-remote-environment-bootstrap";
@@ -465,6 +471,8 @@ function App() {
 	// the effect below reads the persisted state right after mount.
 	const [showOnboarding, setShowOnboarding] = useState(false);
 	const [whatsNew, setWhatsNew] = useState<WhatsNewRelease | null>(null);
+	// Skip the connectors spotlight once connectors are turned off.
+	const connectorsRemoved = !useFeatureFlags().capabilities.canUseConnectors;
 	const [commandBarOpen, setCommandBarOpen] = useState(false);
 	const [exportDiagnosticsOpen, setExportDiagnosticsOpen] = useState(false);
 	// The terminal panel is app-level so it stays open across session
@@ -1304,6 +1312,9 @@ function App() {
 									>
 										<ChatThreadPane
 											key={`${activeThread.id}:${activeThread.environmentId}`}
+											stageNoticeVisible={
+												view !== "settings" && !showOnboarding
+											}
 											handoffUiState={handoffUiState}
 											onHandoffUiAction={dispatchHandoffUi}
 											environmentId={activeThread.environmentId}
@@ -1411,6 +1422,10 @@ function App() {
 								<OnboardingView
 									initialStep={onboardingInitialStep}
 									onComplete={completeOnboarding}
+									onOpenLocalModels={() => {
+										completeOnboarding();
+										handleSettingsSectionChange("Local Models");
+									}}
 								/>
 							</div>
 						</div>
@@ -1428,7 +1443,7 @@ function App() {
 				/>
 			) : null}
 			<QuitHoldHandler bindings={keybindings} />
-			{whatsNew ? (
+			{whatsNew && !("spotlight" in whatsNew && connectorsRemoved) ? (
 				<WhatsNewDialog
 					onOpenChange={(open) => {
 						if (!open) {
@@ -1497,6 +1512,7 @@ function ChatThreadPane({
 	onOpenSessionById,
 	onOpenSetup,
 	onOpenModelSettings,
+	stageNoticeVisible,
 	onOpenLocalModels,
 	onOpenAccountSettings,
 	onPickRemoteWorkspaceDirectory,
@@ -1542,6 +1558,7 @@ function ChatThreadPane({
 	onSelectEnvironment: (environmentId: string) => Promise<void>;
 	onOpenSetup?: () => void;
 	onOpenModelSettings?: () => void;
+	stageNoticeVisible: boolean;
 	onOpenLocalModels?: () => void;
 	onOpenAccountSettings?: () => void;
 	parentSession?: { sessionId: string; title?: string };
@@ -1566,9 +1583,11 @@ function ChatThreadPane({
 		chatTransportState,
 		chatTransportError,
 		isHydratingSession,
+		historyPreview,
 		isCloudSessionExpired,
 		activeAssistantMessageId,
 		activityLabel,
+		isCompacting,
 		config,
 		messages,
 		error,
@@ -1808,6 +1827,10 @@ function ChatThreadPane({
 	const activeWorkspaceCwd = isCloudSession
 		? ""
 		: (config.cwd || config.workspaceRoot || "").trim();
+	// The allow list lives on this machine, so only local folders are gated.
+	const workspaceTrust = useWorkspaceTrust(
+		environmentId === LOCAL_WORKSPACE_ENVIRONMENT_ID ? activeWorkspaceCwd : "",
+	);
 	// Shells are spawned by the native app on this machine, so only local
 	// sessions get a terminal; cloud sandboxes and SSH hosts do not.
 	const terminalEnabled =
@@ -3059,7 +3082,16 @@ function ChatThreadPane({
 	const activeSessionForTitle = hideDeletedSessionUi
 		? null
 		: (sessionId ?? visibleHistorySession?.sessionId ?? null);
-	const displayedMessages = hideDeletedSessionUi ? [] : messages;
+	const showingHistoryPreview =
+		isCloudSession &&
+		isHydratingSession &&
+		messages.length === 0 &&
+		historyPreview.length > 0;
+	const displayedMessages = hideDeletedSessionUi
+		? []
+		: showingHistoryPreview
+			? historyPreview
+			: messages;
 	const displayedError = hideDeletedSessionUi ? null : error;
 	const cloudSessionError = isCloudSession
 		? parseCloudSessionError(displayedError)
@@ -3085,10 +3117,13 @@ function ChatThreadPane({
 		displayedStatus === "stopping";
 	const derivedAgentActivity = useMemo(
 		() =>
-			buildSessionAgentActivity(displayedMessages, {
-				sessionActive: isSessionActive,
-			}),
-		[displayedMessages, isSessionActive],
+			buildSessionAgentActivity(
+				showingHistoryPreview ? [] : displayedMessages,
+				{
+					sessionActive: isSessionActive,
+				},
+			),
+		[displayedMessages, isSessionActive, showingHistoryPreview],
 	);
 	// The roster is read for every displayed session, not gated on the tally
 	// above: that tally only sees the newest messages, so gating on it would hide
@@ -3239,7 +3274,10 @@ function ChatThreadPane({
 	);
 
 	const isAppReady =
-		chatTransportState === "connected" && providersLoaded && workspacesLoaded;
+		chatTransportState === "connected" &&
+		providersLoaded &&
+		workspacesLoaded &&
+		workspaceTrust.status !== "checking";
 
 	if (!isAppReady) {
 		return (
@@ -3261,10 +3299,22 @@ function ChatThreadPane({
 		);
 	}
 
+	if (workspaceTrust.status === "untrusted") {
+		return (
+			<WorkspaceTrustGate
+				onDecline={
+					sessionId || historySession ? undefined : () => void selectChat()
+				}
+				onTrust={workspaceTrust.trust}
+				path={activeWorkspaceCwd}
+			/>
+		);
+	}
+
 	const chatComposer = (
 		<ChatInputBar
 			sessionId={sessionId}
-			readOnly={isCloudSessionExpired}
+			readOnly={isCloudSessionExpired || showingHistoryPreview}
 			attachments={attachmentList}
 			cloudHandoffAvailable={cloudAgentsEnabled}
 			environmentId={environmentId}
@@ -3298,6 +3348,8 @@ function ChatThreadPane({
 			provider={config.provider}
 			reasoningEffort={config.reasoningEffort}
 			status={status}
+			placeholder={showingHistoryPreview ? "Getting session ready…" : undefined}
+			isCompacting={isCompacting}
 			summary={summary}
 			thinking={config.thinking}
 			variant={isWelcomeState ? "welcome" : "conversation"}
@@ -3332,6 +3384,11 @@ function ChatThreadPane({
 
 	return (
 		<WorkspaceProvider value={workspaceContextValue}>
+			<ClineProviderStageNotice
+				provider={config.provider}
+				visible={stageNoticeVisible && !isCloudSession}
+				onConfigure={() => onOpenModelSettings?.()}
+			/>
 			{/* Requires `dragDropEnabled: false` on the Tauri window so the native shell does not swallow OS file drags. */}
 			<AttachmentDropZone
 				className={
@@ -3343,7 +3400,7 @@ function ChatThreadPane({
 								"grid h-full min-h-0 flex-1 grid-cols-[minmax(0,1fr)_auto] grid-rows-[minmax(0,1fr)_auto] overflow-hidden"
 							: "grid h-full min-h-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[minmax(0,1fr)_auto] overflow-hidden"
 				}
-				disabled={isCloudSessionExpired}
+				disabled={isCloudSessionExpired || showingHistoryPreview}
 				description={
 					isCloudSession
 						? "Images will be added to your next message"
@@ -3443,7 +3500,10 @@ function ChatThreadPane({
 								pendingAskQuestions={pendingAskQuestions}
 								sessionId={displayedSessionId}
 								streamingMessageId={activeAssistantMessageId}
-								isSessionSwitching={displayedIsSwitching}
+								isHistoryPreview={showingHistoryPreview}
+								isSessionSwitching={
+									displayedIsSwitching && !showingHistoryPreview
+								}
 								status={
 									isProvisioningCloudSession ? "starting" : displayedStatus
 								}
